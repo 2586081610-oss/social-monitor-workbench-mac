@@ -20,6 +20,7 @@ workbuddy/pending/
 workbuddy/triggers/
 workbuddy/monitor_heartbeat.json
 workbuddy/onetime_poll.log
+workbuddy/ad_alerts/
 # 评论采集的运行结果（结构化数据、报告、评论图片、任务状态，只留本地）
 workbuddy/xhs_comments/
 

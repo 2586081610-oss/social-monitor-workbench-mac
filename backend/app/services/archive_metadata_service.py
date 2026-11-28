@@ -841,7 +841,9 @@ def build_archive_metadata(
         return selected
 
     platform = chosen_identity("platform", required=True)
-    title = chosen_identity("title", required=True)
+    # 空标题是合法边界（如抖音图文 desc 为空）：与目录命名一致回退为 "untitled"，
+    # 否则 download_and_checkpoint 会因 required=True 抛 ValueError 而把已下载的图集标 FAILED。
+    title = chosen_identity("title") or "untitled"
     external_id = chosen_identity("external_id")
     url = chosen_identity("url")
     creator = _value(work, "creator")

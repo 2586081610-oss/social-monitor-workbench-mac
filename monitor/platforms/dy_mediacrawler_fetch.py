@@ -21,9 +21,9 @@ _PLATFORM_DIR = Path(__file__).resolve().parent
 if str(_PLATFORM_DIR) not in sys.path:
     sys.path.append(str(_PLATFORM_DIR))
 try:
-    from monitor.platforms.douyin_content import infer_content_type  # noqa: E402
+    from monitor.platforms.douyin_content import detect_ad_or_commerce, infer_content_type  # noqa: E402
 except ImportError:  # 脚本方式执行（MediaCrawler venv）
-    from douyin_content import infer_content_type  # noqa: E402
+    from douyin_content import detect_ad_or_commerce, infer_content_type  # noqa: E402
 
 
 def _iso(ts) -> str | None:
@@ -102,6 +102,8 @@ async def _fetch(sec_uid: str, count: int) -> list[dict]:
                 cover = cover[0] if cover else ""
             except Exception:
                 cover = ""
+            # 带货/广告前置识别：结构标记 + 标题/文案关键词，随作品一并传递供流水线跳过
+            is_ads, ad_reason = detect_ad_or_commerce(aw)
             items.append(
                 {
                     "platform": "douyin",
@@ -111,6 +113,8 @@ async def _fetch(sec_uid: str, count: int) -> list[dict]:
                     "published_at": _iso(aw.get("create_time")),
                     "content_type": infer_content_type(aw),
                     "cover_url": cover or None,
+                    "is_ads": is_ads,
+                    "ad_reason": ad_reason,
                 }
             )
         return items

@@ -93,6 +93,9 @@ def init_db(*, db_engine=None, session_factory=None, create_dirs: bool = True) -
         _ensure_column(conn, "creators", "next_poll_at", "TEXT")
         _ensure_column(conn, "creators", "poll_fail_streak", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "creators", "last_poll_error", "TEXT")
+        # v0.9 迁移：works 带货/广告前置识别标记（幂等，老库补列，默认非带货）
+        _ensure_column(conn, "works", "is_ads", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "works", "ad_reason", "TEXT")
 
     with session_factory() as db:
         from app.repositories.health_repo import get_cookie, upsert_cookie

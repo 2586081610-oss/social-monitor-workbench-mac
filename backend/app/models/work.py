@@ -41,6 +41,9 @@ class Work(Base):
     media_urls: Mapped[str | None] = mapped_column(Text, nullable=True)
     # v0.6：作品封面图（原平台封面 URL，前端列表展示）
     cover_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # v0.9：抖音带货/广告前置识别（1=带货或广告，跳过下载流水线）；ad_reason 记录触发原因
+    is_ads: Mapped[int] = mapped_column(nullable=False, default=0)
+    ad_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="NEW")
     task_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
     media_path: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -168,6 +168,11 @@ def _upsert_creator_entries(db: Session, creator: Creator, entries: list[dict]) 
             fields["media_urls"] = json.dumps(media_urls, ensure_ascii=False)
         if "cover_url" in item:
             fields["cover_url"] = item.get("cover_url")
+        # 带货/广告前置识别标记（抖音抓取子进程提取，随作品一并落库供流水线跳过）
+        if "is_ads" in item:
+            fields["is_ads"] = 1 if item.get("is_ads") else 0
+        if item.get("ad_reason"):
+            fields["ad_reason"] = item["ad_reason"]
         work = work_repo.upsert(
             db,
             item["platform"],
@@ -1223,12 +1228,56 @@ def process_link_analysis(work_id: int) -> dict[str, str | int]:
         return {"work_id": work.id, "status": work.status}
 
 
+_AD_SKIP_LAST_ERROR = "[广告/带货跳过] 已识别为带货或广告内容，跳过流水线"
+
+
+def _work_ad_reason(work) -> str | None:
+    """下载前带货/广告前置识别：结构标记（is_ads/ad_reason）或标题文案关键词。"""
+    if getattr(work, "is_ads", 0):
+        return getattr(work, "ad_reason", None) or "is_ads"
+    if getattr(work, "platform", None) == "douyin":
+        from monitor.platforms.douyin_content import detect_ad_text
+
+        if detect_ad_text(getattr(work, "title", None)):
+            return "ad_text"
+    return None
+
+
+def _write_ad_alert(work, reason: str) -> None:
+    """在 workbuddy/ad_alerts/ 下写一条简明 JSON 提示（供人工核对带货/广告跳过）。"""
+    ad_alerts_dir = settings.workbuddy_dir / "ad_alerts"
+    try:
+        ad_alerts_dir.mkdir(parents=True, exist_ok=True)
+        creator_name = getattr(getattr(work, "creator", None), "name", None) or ""
+        payload = {
+            "work_id": work.id,
+            "creator": creator_name,
+            "title": getattr(work, "title", None) or "",
+            "reason": reason,
+            "detected_at": now_iso(),
+        }
+        (ad_alerts_dir / f"ad_alert_{work.id}.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError as exc:  # noqa: BLE001 - 提示写入失败不阻塞跳过
+        logger.warning("带货/广告提示写入失败 work_id=%s error_type=%s", work.id, type(exc).__name__)
+
+
+def _mark_ad_skip(db: Session, work, reason: str) -> None:
+    """带货/广告作品：置 DONE、记录固定跳过文案，并落盘一条 JSON 提示。"""
+    work.status = "DONE"
+    work.last_error = _AD_SKIP_LAST_ERROR
+    _write_ad_alert(work, reason)
+
+
 def run_pipeline() -> None:
     """处理 NEW/QUEUED 作品：下载→转写→抽帧→素材就绪清单；失败落 FAILED 可重试（AC-8）。
 
-    source_type=personal_source 且状态 NEW 的作品**不在这里处理**：个人来源作品
-    的自动下载由独立的授权开关（douyin_personal_auto_download）与专用步骤负责，
-    避免个人来源同步隐式启动/扩大全局下载队列。显式重试（QUEUED）仍走本流水线。
+    下载前先做带货/广告前置识别：命中则跳过下载/转写/抽帧/AI 笔记，置 DONE 并
+    写提示（不污染失败重试队列）。source_type=personal_source 且状态 NEW 的作品
+    **不在这里处理**：个人来源作品的自动下载由独立的授权开关
+    （douyin_personal_auto_download）与专用步骤负责，避免个人来源同步隐式启动/
+    扩大全局下载队列。显式重试（QUEUED）仍走本流水线。
     浏览器播放兜底按**作品事实**统一裁决：被个人来源事实覆盖的作品（含先由
     博主监控登记、后被 F2 发现的跨来源作品）一律禁用，不因来源字段绕开策略。
     """
@@ -1253,6 +1302,13 @@ def run_pipeline() -> None:
                 work.source_type != "personal_source"
                 and not _work_has_personal_facts(db, work.id)
             )
+            ad_reason = _work_ad_reason(work)
+            if ad_reason is not None:
+                _mark_ad_skip(db, work, ad_reason)
+                _clear_claim(db, work.id)
+                db.commit()
+                logger.info("work %s 识别为带货/广告，跳过流水线 reason=%s", work.id, ad_reason)
+                continue
             try:
                 _process_work(db, work, write_pending=True, allow_browser_fallback=allow_browser_fallback)
                 _clear_claim(db, work.id)
