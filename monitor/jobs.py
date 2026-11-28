@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -57,6 +58,28 @@ _PLATFORM_DEFAULT_INTERVALS = {
     "xhs": lambda: settings.poll_xhs_interval,
 }
 _FAILURE_RETRY_SECONDS = 30 * 60
+_QUIET_START_HOUR = 2
+_QUIET_END_HOUR = 8
+_BJ_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _in_quiet_hours(now: datetime | None = None) -> bool:
+    """北京时间 02:00~08:00 静默窗口：不发起自动抓取，降低风控。"""
+    cur = (now or datetime.now(timezone.utc)).astimezone(_BJ_TZ)
+    return _QUIET_START_HOUR <= cur.hour < _QUIET_END_HOUR
+
+
+def _apply_jitter_and_quiet_window(base_dt: datetime, interval_seconds: int) -> datetime:
+    """对下一次检测时间施加 ±15% 随机波动，并避开北京时间 02:00~08:00 静默期。"""
+    jitter_span = max(30, int(interval_seconds * 0.15))
+    target_utc = base_dt + timedelta(seconds=interval_seconds + random.randint(-jitter_span, jitter_span))
+    local_dt = target_utc.astimezone(_BJ_TZ)
+    if _QUIET_START_HOUR <= local_dt.hour < _QUIET_END_HOUR:
+        wake_local = local_dt.replace(hour=_QUIET_END_HOUR, minute=0, second=0, microsecond=0) + timedelta(
+            seconds=random.randint(60, 1200)
+        )
+        return wake_local.astimezone(timezone.utc)
+    return target_utc
 
 
 def _creator_effective_interval(creator: Creator) -> int:
@@ -69,34 +92,30 @@ def _creator_effective_interval(creator: Creator) -> int:
 
 
 def _creator_due(creator: Creator, *, now: datetime | None = None) -> bool:
-    """该博主本轮是否到期：next_poll_at 为空或已过即到期（老数据/新博主立即检测）。"""
+    """该博主本轮是否到期：静默窗口内跳过；next_poll_at 为空或已过即到期。"""
+    cur = now or datetime.now(timezone.utc)
+    if _in_quiet_hours(cur):
+        return False
     nxt = parse_iso(getattr(creator, "next_poll_at", None))
     if nxt is None:
         return True
-    now = now or datetime.now(timezone.utc)
-    return nxt <= now
+    return nxt <= cur
 
 
 def _mark_creator_success(creator: Creator) -> None:
-    """成功检测：按博主间隔排下一次，清零失败计数与错误。"""
-    from datetime import timedelta
-
+    """成功检测：按博主间隔+随机波动排下一次（避开 02:00~08:00），清零失败计数与错误。"""
     creator.last_poll_at = now_iso()
-    creator.next_poll_at = (
-        datetime.now(timezone.utc) + timedelta(seconds=_creator_effective_interval(creator))
-    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    next_dt = _apply_jitter_and_quiet_window(datetime.now(timezone.utc), _creator_effective_interval(creator))
+    creator.next_poll_at = next_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     creator.poll_fail_streak = 0
     creator.last_poll_error = None
 
 
 def _mark_creator_failure(creator: Creator, message: str) -> None:
-    """失败检测：30 分钟后重试；连续失败计数递增（≥2 前端警示）。"""
-    from datetime import timedelta
-
+    """失败检测：30 分钟+随机波动后重试（避开 02:00~08:00）；连续失败计数递增。"""
     creator.poll_fail_streak = (creator.poll_fail_streak or 0) + 1
-    creator.next_poll_at = (
-        datetime.now(timezone.utc) + timedelta(seconds=_FAILURE_RETRY_SECONDS)
-    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    next_dt = _apply_jitter_and_quiet_window(datetime.now(timezone.utc), _FAILURE_RETRY_SECONDS)
+    creator.next_poll_at = next_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     creator.last_poll_error = (message or "unknown error")[:200]
 
 
@@ -264,6 +283,9 @@ def poll_douyin() -> None:
 
     无 MediaCrawler/无 cookie → fail（poll_logs 记 detail）；单博主异常不阻塞其余。
     """
+    if _in_quiet_hours():
+        logger.debug("douyin 处于夜间静默期（02:00~08:00 CST），跳过本轮自动抓取")
+        return
     adapter = DouyinMediaCrawlerAdapter(settings.mediacrawler_dir)
     started = now_iso()
     with SessionLocal() as db:
@@ -285,6 +307,8 @@ def poll_douyin() -> None:
                 continue
             if not _creator_due(creator):
                 continue
+            if ok_count or failed_count:
+                time.sleep(random.uniform(3.0, 9.0))
             try:
                 entries = adapter.poll_creator(sec_uid)
             except Exception as e:  # noqa: BLE001  单博主失败不阻塞其余
@@ -295,6 +319,8 @@ def poll_douyin() -> None:
                 continue
             total_new += _upsert_creator_entries(db, creator, entries)
             ok_count += 1
+        if ok_count == 0 and failed_count == 0:
+            return
         _update_cookie(db, "douyin", "OK" if ok_count and not failed_count else "FAIL", "MediaCrawler 监测")
         health_repo.create_poll_log(db, "douyin", "ok" if ok_count and not failed_count else "fail", detail=(f"{failed_count} creator poll(s) failed" if failed_count else None), started_at=started, new_works=total_new)
         db.commit()

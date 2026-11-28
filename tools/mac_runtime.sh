@@ -6,6 +6,13 @@ merge_loopback_proxy() {
     case ",${no_proxy:-}," in *",$loopback,"*) ;; *) no_proxy="${no_proxy:+$no_proxy,}$loopback" ;; esac
   done
   export NO_PROXY no_proxy
+  # Guard long-lived services against transient agent-session TMPDIRs that get deleted after a turn/session ends.
+  case "${TMPDIR:-}" in
+    ""|*antigravity-tmp*)
+      TMPDIR="/tmp"; export TMPDIR ;;
+    *)
+      [ -d "$TMPDIR" ] || { TMPDIR="/tmp"; export TMPDIR; } ;;
+  esac
 }
 
 lock_runtime() {

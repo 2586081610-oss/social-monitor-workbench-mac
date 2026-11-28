@@ -13,8 +13,21 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
+import tempfile
 from pathlib import Path
+
+
+def _sanitize_tmpdir() -> None:
+    """Avoid inheriting transient agent-session TMPDIRs in long-lived monitor processes."""
+    tmpdir = os.environ.get("TMPDIR", "")
+    if not tmpdir or "antigravity-tmp" in tmpdir or not Path(tmpdir).is_dir():
+        os.environ["TMPDIR"] = "/tmp"
+        tempfile.tempdir = "/tmp"
+
+
+_sanitize_tmpdir()
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
